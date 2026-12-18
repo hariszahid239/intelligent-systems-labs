@@ -1,0 +1,1197 @@
+"""
+A* and D* Lite path planner  (Intelligent Systems assignment)
+=============================================================
+
+Run modes
+---------
+    python astar_dstar_lite.py            -> interactive GUI (tkinter, no extra installs)
+    python astar_dstar_lite.py --demo     -> console demo (ASCII output)
+    python astar_dstar_lite.py --test     -> self-test: checks D* Lite == A* on random grids
+
+GUI highlights
+--------------
+    * opens maximised; F11 = true full screen, Esc = leave full screen
+    * grid is any size from 3 x 3 up to 200 x 200 (rows and columns set separately)
+      and always scales to fill the window
+    * left-drag = draw walls, right-drag = erase walls (also works while the robot
+      is moving - D* Lite replans on the fly)
+    * shortcuts:  A = run A*,  D = run D* Lite,  S = step,  Space = pause/resume,
+                  R = reset search,  C = clear walls
+
+Grid coordinates are (row, col) with (0, 0) in the top-left corner.
+Costs are integers (straight = 10, diagonal = 14) so equality tests in D* Lite are
+exact; divide by 10 to read them as "cells travelled".  Diagonal moves are optional
+and never cut corners.
+
+Contents
+--------
+    Grid        : map, obstacles, neighbours, edge costs, heuristic
+    astar()     : classic A* (plans from scratch every time)
+    DStarLite   : incremental replanning (Koenig & Likhachev, D* Lite with k_m)
+    run_gui()   : tkinter front-end
+"""
+
+import heapq
+import itertools
+import random
+import sys
+
+INF = float("inf")
+STRAIGHT, DIAG = 10, 14
+
+# ----------------------------------------------------------------------------
+# Grid / environment
+# ----------------------------------------------------------------------------
+
+
+class Grid:
+    def __init__(self, rows=10, cols=None, diagonal=False):
+        self.rows = rows
+        self.cols = rows if cols is None else cols
+        self.walls = set()          # obstacle cells  {(row, col), ...}
+        self.diagonal = diagonal    # False: 4-connected, True: 8-connected
+
+    @property
+    def moves(self):
+        m = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        if self.diagonal:
+            m += [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+        return m
+
+    def in_bounds(self, c):
+        return 0 <= c[0] < self.rows and 0 <= c[1] < self.cols
+
+    def blocked(self, c):
+        return (not self.in_bounds(c)) or c in self.walls
+
+    def edge_cost(self, a, b):
+        """Cost of moving between two ADJACENT cells (INF if impossible). Symmetric."""
+        if self.blocked(a) or self.blocked(b):
+            return INF
+        dr, dc = b[0] - a[0], b[1] - a[1]
+        if dr and dc:                                   # diagonal move
+            if not self.diagonal:
+                return INF
+            # no corner cutting: both side cells must be free
+            if self.blocked((a[0] + dr, a[1])) or self.blocked((a[0], a[1] + dc)):
+                return INF
+            return DIAG
+        return STRAIGHT
+
+    def neighbors(self, u):
+        """Yield (neighbour, cost) for every legal move out of u.
+        The graph is undirected, so successors == predecessors."""
+        for dr, dc in self.moves:
+            v = (u[0] + dr, u[1] + dc)
+            c = self.edge_cost(u, v)
+            if c < INF:
+                yield v, c
+
+    def heuristic(self, a, b):
+        """Admissible + consistent: Manhattan (4-conn) or octile (8-conn)."""
+        dr, dc = abs(a[0] - b[0]), abs(a[1] - b[1])
+        if self.diagonal:
+            return STRAIGHT * (dr + dc) - (2 * STRAIGHT - DIAG) * min(dr, dc)
+        return STRAIGHT * (dr + dc)
+
+
+# ----------------------------------------------------------------------------
+# A*
+# ----------------------------------------------------------------------------
+
+
+class SearchResult:
+    def __init__(self, path, cost, expanded, g):
+        self.path = path            # list of cells start..goal, or None
+        self.cost = cost            # INF if no path
+        self.expanded = expanded    # cells in order of expansion
+        self.g = g                  # g-values of all generated cells (open + closed)
+
+
+def astar(grid, start, goal):
+    counter = itertools.count()     # tie-breaker so heap never compares cells
+    g = {start: 0}
+    parent = {}
+    h0 = grid.heuristic(start, goal)
+    open_heap = [(h0, h0, next(counter), start)]      # (f, h, count, cell)
+    closed, expanded = set(), []
+
+    while open_heap:
+        _, _, _, u = heapq.heappop(open_heap)
+        if u in closed:
+            continue
+        closed.add(u)
+        expanded.append(u)
+        if u == goal:
+            path = [u]
+            while path[-1] != start:
+                path.append(parent[path[-1]])
+            path.reverse()
+            return SearchResult(path, g[u], expanded, dict(g))
+        for v, c in grid.neighbors(u):
+            ng = g[u] + c
+            if ng < g.get(v, INF):
+                g[v] = ng
+                parent[v] = u
+                hv = grid.heuristic(v, goal)
+                heapq.heappush(open_heap, (ng + hv, hv, next(counter), v))
+    return SearchResult(None, INF, expanded, dict(g))
+
+
+# ----------------------------------------------------------------------------
+# D* Lite
+# ----------------------------------------------------------------------------
+
+
+class _PQ:
+    """Priority queue with update/remove (lazy deletion)."""
+
+    def __init__(self):
+        self.heap = []
+        self.entries = {}           # node -> its current valid key
+
+    def push(self, node, key):      # insert or update
+        self.entries[node] = key
+        heapq.heappush(self.heap, (key, node))
+
+    def remove(self, node):
+        self.entries.pop(node, None)
+
+    def _clean(self):
+        while self.heap and self.entries.get(self.heap[0][1]) != self.heap[0][0]:
+            heapq.heappop(self.heap)
+
+    def top(self):                  # -> (key, node) or ((inf, inf), None)
+        self._clean()
+        return self.heap[0] if self.heap else ((INF, INF), None)
+
+
+class DStarLite:
+    """
+    Searches BACKWARDS from the goal towards the robot.  After the robot moves or
+    the map changes, only the affected part of the search is repaired.
+
+        g(s)   : current cost-to-goal estimate
+        rhs(s) : one-step look-ahead value  = min over neighbours (c + g)
+        s is 'consistent' when g == rhs; inconsistent cells live in the queue.
+    """
+
+    def __init__(self, grid, start, goal):
+        self.grid, self.start, self.goal = grid, start, goal
+        self.s_last = start
+        self.km = 0
+        self.g, self.rhs = {}, {}
+        self.queue = _PQ()
+        self.rhs[goal] = 0
+        self.queue.push(goal, self.key(goal))
+
+    # -- helpers ------------------------------------------------------------
+    def G(self, u):
+        return self.g.get(u, INF)
+
+    def RHS(self, u):
+        return self.rhs.get(u, INF)
+
+    def key(self, u):
+        m = min(self.G(u), self.RHS(u))
+        return (m + self.grid.heuristic(self.start, u) + self.km, m)
+
+    def update_vertex(self, u):
+        if u != self.goal:
+            self.rhs[u] = min((c + self.G(v) for v, c in self.grid.neighbors(u)),
+                              default=INF)
+        if self.G(u) != self.RHS(u):
+            self.queue.push(u, self.key(u))
+        else:
+            self.queue.remove(u)
+
+    # -- main procedure -------------------------------------------------------
+    def compute_shortest_path(self):
+        """Repair the search until the robot's cell is consistent.
+        Returns the number of cell expansions performed by this call."""
+        expanded = 0
+        while True:
+            k_old, u = self.queue.top()
+            if not (k_old < self.key(self.start) or self.RHS(self.start) != self.G(self.start)):
+                break
+            k_new = self.key(u)
+            if k_old < k_new:                          # key is out of date
+                self.queue.push(u, k_new)
+            elif self.G(u) > self.RHS(u):              # over-consistent -> lower g
+                self.g[u] = self.RHS(u)
+                self.queue.remove(u)
+                expanded += 1
+                for s, _ in self.grid.neighbors(u):
+                    self.update_vertex(s)
+            else:                                      # under-consistent -> reset g
+                self.g[u] = INF
+                expanded += 1
+                self.update_vertex(u)
+                for s, _ in self.grid.neighbors(u):
+                    self.update_vertex(s)
+        return expanded
+
+    def notify_cells_changed(self, cells):
+        """Call AFTER obstacles in `cells` were added/removed in grid.walls
+        (and after the robot moved).  Then call compute_shortest_path()."""
+        self.km += self.grid.heuristic(self.s_last, self.start)
+        self.s_last = self.start
+        affected = set()
+        for (r, c) in cells:
+            # a cell changes the edges around it (and diagonal edges beside it),
+            # all of which have both endpoints inside its 3x3 neighbourhood
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    n = (r + dr, c + dc)
+                    if self.grid.in_bounds(n):
+                        affected.add(n)
+        for u in affected:
+            self.update_vertex(u)
+
+    # -- using the result -------------------------------------------------------
+    def best_successor(self, u):
+        best, best_val = None, INF
+        for v, c in self.grid.neighbors(u):
+            val = c + self.G(v)
+            if val < best_val:
+                best, best_val = v, val
+        return best
+
+    def extract_path(self):
+        """Greedy path from the robot to the goal following g-values (or None)."""
+        path, u, seen = [self.start], self.start, {self.start}
+        while u != self.goal:
+            u = self.best_successor(u)
+            if u is None or u in seen:
+                return None
+            path.append(u)
+            seen.add(u)
+        return path
+
+
+# ----------------------------------------------------------------------------
+# Console demo
+# ----------------------------------------------------------------------------
+
+
+def ascii_map(grid, start, goal, path=(), robot=None, trail=()):
+    rows = []
+    for r in range(grid.rows):
+        line = []
+        for c in range(grid.cols):
+            cell = (r, c)
+            if cell == robot:
+                ch = "R"
+            elif cell == start:
+                ch = "S"
+            elif cell == goal:
+                ch = "G"
+            elif cell in grid.walls:
+                ch = "#"
+            elif cell in trail:
+                ch = "o"
+            elif cell in path:
+                ch = "*"
+            else:
+                ch = "."
+            line.append(ch)
+        rows.append(" ".join(line))
+    return "\n".join(rows)
+
+
+def demo():
+    grid = Grid(10, 10, diagonal=False)
+    start, goal = (0, 0), (9, 9)
+    grid.walls = {(2, c) for c in range(0, 8)} | {(5, c) for c in range(2, 10)} | {(7, 4), (8, 4)}
+
+    print("=== A* ===")
+    res = astar(grid, start, goal)
+    print(ascii_map(grid, start, goal, res.path))
+    print(f"cost={res.cost / 10:g}  steps={len(res.path) - 1}  expanded={len(res.expanded)}\n")
+
+    print("=== D* Lite (robot walks; a new wall appears on its route at step 4) ===")
+    ds = DStarLite(grid, start, goal)
+    n = ds.compute_shortest_path()
+    print(f"initial plan: cost={ds.G(start) / 10:g}, expanded={n}")
+    trail = [start]
+    step = 0
+    while ds.start != goal:
+        if step == 4:
+            blocker = ds.extract_path()[3]                 # a cell on the planned route
+            grid.walls.add(blocker)
+            ds.notify_cells_changed([blocker])
+            n = ds.compute_shortest_path()
+            ref = astar(grid, ds.start, goal)
+            print(f"\nwall added at {blocker}: D* Lite replanning expanded {n} cells, "
+                  f"A* from scratch would expand {len(ref.expanded)}")
+        nxt = ds.best_successor(ds.start)
+        if nxt is None:
+            print("no path!")
+            break
+        ds.start = nxt
+        trail.append(nxt)
+        step += 1
+    print(ascii_map(grid, start, goal, path=(), robot=ds.start, trail=set(trail)))
+    print(f"robot reached goal in {len(trail) - 1} steps")
+
+
+# ----------------------------------------------------------------------------
+# Self-test: D* Lite must always give the same optimal cost as A*
+# ----------------------------------------------------------------------------
+
+
+def self_test(trials=400, seed=7):
+    rng = random.Random(seed)
+    checks = 0
+    for t in range(trials):
+        rows, cols = rng.choice([(10, 10), (7, 13), (15, 6), (20, 20)])   # incl. non-square
+        cells = [(r, c) for r in range(rows) for c in range(cols)]
+        diag = rng.random() < 0.5
+        grid = Grid(rows, cols, diag)
+        start, goal = rng.sample(cells, 2)
+        density = rng.choice([0.1, 0.2, 0.3, 0.4])
+        grid.walls = {c for c in cells if c not in (start, goal) and rng.random() < density}
+
+        ds = DStarLite(grid, start, goal)
+        ds.compute_shortest_path()
+        ref = astar(grid, start, goal)
+        assert ds.G(start) == ref.cost, f"initial mismatch, trial {t}"
+        checks += 1
+
+        # robot walks while the map keeps changing randomly
+        for _ in range(60):
+            if ds.start == goal or ds.G(ds.start) == INF:
+                break
+            ds.start = ds.best_successor(ds.start)
+            changed = []
+            for _ in range(rng.choice([0, 1, 2, 3])):
+                cell = rng.choice(cells)
+                if cell in (ds.start, goal):
+                    continue
+                grid.walls ^= {cell}                     # toggle obstacle
+                changed.append(cell)
+            if changed:
+                ds.notify_cells_changed(changed)
+                ds.compute_shortest_path()
+                ref = astar(grid, ds.start, goal)
+                assert ds.G(ds.start) == ref.cost, f"replan mismatch, trial {t}"
+                checks += 1
+    print(f"OK - D* Lite matched A* optimal cost in all {checks} checks "
+          f"({trials} random maps, square and rectangular, 4- and 8-connected, "
+          f"with dynamic obstacle changes).")
+
+
+# ----------------------------------------------------------------------------
+# GUI
+# ----------------------------------------------------------------------------
+
+
+def run_gui():
+    import tkinter as tk
+
+    # ---------- dark blue theme ----------
+    T = dict(
+        bg="#060c1f", panel="#0b1531", card="#101d40", card2="#182b59", border="#25397a",
+        text="#e8eefc", muted="#8ea2cc", accent="#3b82f6", accent_hi="#60a5fa",
+        cyan="#22d3ee", green="#22c55e", red="#ef4444", amber="#fbbf24", orange="#fb923c",
+        cell="#0b1836", gridline="#172a5c", wall="#8b9cc6", explored="#1b409a",
+        gtext="#b4c4ee", htext="#7dd3fc", open="#0e6a7d", changed="#d946ef",
+    )
+    CHANGE_TTL = 4          # robot steps a changed state stays highlighted
+    F, FM = "Segoe UI", "Consolas"
+    MIN_N, MAX_N = 3, 200
+
+    def line_cells(a, b):
+        """Cells on the straight line a -> b (so fast mouse drags leave no gaps)."""
+        n = max(abs(b[0] - a[0]), abs(b[1] - a[1]))
+        if n == 0:
+            return [a]
+        return [(round(a[0] + (b[0] - a[0]) * i / n), round(a[1] + (b[1] - a[1]) * i / n))
+                for i in range(n + 1)]
+
+    PALETTE = {"primary": ("#2563eb", "#3b82f6"), "cyan": ("#0e7490", "#06b6d4"),
+               "ghost": (T["card2"], "#25438a")}
+
+    def make_button(parent, text, cmd, kind="ghost"):
+        # a Label styled as a button: looks identical on Windows / Linux / macOS
+        bg, hi = PALETTE[kind]
+        b = tk.Label(parent, text=text, bg=bg, fg="white", font=(F, 10, "bold"),
+                     padx=8, pady=8, cursor="hand2")
+        b.bind("<Enter>", lambda e: b.config(bg=hi))
+        b.bind("<Leave>", lambda e: b.config(bg=bg))
+        b.bind("<Button-1>", lambda e: cmd())
+        return b
+
+    def make_toggle(parent, text, var, cmd=None):
+        lbl = tk.Label(parent, bg=T["card"], font=(F, 10), cursor="hand2", anchor="w")
+
+        def refresh():
+            on = var.get()
+            lbl.config(text=("\u2611  " if on else "\u2610  ") + text,
+                       fg=T["cyan"] if on else T["muted"])
+
+        def click(_):
+            var.set(not var.get())
+            refresh()
+            if cmd:
+                cmd()
+
+        lbl.bind("<Button-1>", click)
+        refresh()
+        return lbl
+
+    class App:
+        def __init__(self, root):
+            self.root = root
+            root.title("A* and D* Lite - path planning playground")
+            root.configure(bg=T["bg"])
+            root.minsize(1000, 640)
+
+            self.grid = Grid(10, 10, diagonal=False)
+            self.start, self.goal = (0, 0), (9, 9)
+            self.mode = tk.StringVar(value="wall")
+            self.diag_var = tk.BooleanVar(value=False)
+            self.show_g = tk.BooleanVar(value=True)
+            self.speed = tk.IntVar(value=350)
+            self.density = tk.IntVar(value=25)
+            self.rows_var = tk.StringVar(value="10")
+            self.cols_var = tk.StringVar(value="10")
+            self.status = tk.StringVar()
+            self.after_id = None
+            self.resize_job = None
+            self.paint = True
+            self.last_cell = None
+            self.fullscreen = False
+            self.cs, self.ox, self.oy = 30, 0, 0
+            self.rects, self.fills = [], []
+            self._clear_state()
+            self._build_ui()
+            self.set_mode("wall")
+            self.say("Left-drag to draw walls, right-drag to erase. Then run A* or D* Lite.")
+            self.maximize()
+            self.bind_keys()
+
+        # ---------------- window ----------------
+        def maximize(self):
+            r = self.root
+            try:
+                r.state("zoomed")                       # Windows / some Linux
+            except tk.TclError:
+                try:
+                    r.attributes("-zoomed", True)       # Linux X11
+                except tk.TclError:
+                    r.geometry(f"{r.winfo_screenwidth()}x{r.winfo_screenheight()}+0+0")
+
+        def toggle_fullscreen(self, _=None):
+            self.fullscreen = not self.fullscreen
+            self.root.attributes("-fullscreen", self.fullscreen)
+
+        def exit_fullscreen(self, _=None):
+            if self.fullscreen:
+                self.fullscreen = False
+                self.root.attributes("-fullscreen", False)
+
+        def bind_keys(self):
+            def key(fn):
+                def handler(e):
+                    if isinstance(e.widget, tk.Spinbox):
+                        return
+                    fn()
+                return handler
+            r = self.root
+            r.bind("<F11>", self.toggle_fullscreen)
+            r.bind("<Escape>", self.exit_fullscreen)
+            r.bind("<space>", key(self.toggle_run))
+            r.bind("<Key-a>", key(self.run_astar))
+            r.bind("<Key-d>", key(self.start_dstar))
+            r.bind("<Key-s>", key(self.step_dstar))
+            r.bind("<Key-r>", key(self.reset_search))
+            r.bind("<Key-c>", key(self.clear_walls))
+
+        # ---------------- UI ----------------
+        def _build_ui(self):
+            root = self.root
+            root.rowconfigure(1, weight=1)
+            root.columnconfigure(0, weight=1)
+
+            # header
+            hdr = tk.Frame(root, bg=T["panel"])
+            hdr.grid(row=0, column=0, columnspan=2, sticky="ew")
+            tk.Frame(hdr, bg=T["accent"], width=6).pack(side="left", fill="y")
+            tk.Label(hdr, text="A*  \u00b7  D* Lite", bg=T["panel"], fg=T["text"],
+                     font=(F, 18, "bold")).pack(side="left", padx=(14, 8), pady=8)
+            tk.Label(hdr, text="path planning playground", bg=T["panel"], fg=T["muted"],
+                     font=(F, 11)).pack(side="left", pady=(10, 0))
+            self.size_lbl = tk.Label(hdr, bg=T["panel"], fg=T["cyan"], font=(F, 12, "bold"))
+            self.size_lbl.pack(side="right", padx=16)
+            tk.Label(hdr, text="F11 full screen  \u00b7  Esc exit  \u00b7  Space pause  \u00b7  "
+                               "right-drag erases", bg=T["panel"], fg=T["muted"],
+                     font=(F, 9)).pack(side="right", padx=10)
+
+            # board
+            board = tk.Frame(root, bg=T["bg"])
+            board.grid(row=1, column=0, sticky="nsew")
+            self.canvas = tk.Canvas(board, bg=T["bg"], highlightthickness=0)
+            self.canvas.pack(fill="both", expand=True, padx=8, pady=8)
+            cv = self.canvas
+            cv.bind("<Configure>", self.on_canvas_resize)
+            cv.bind("<Button-1>", self.on_press)
+            cv.bind("<B1-Motion>", self.on_drag)
+            for seq in ("<Button-3>", "<Button-2>"):
+                cv.bind(seq, lambda e: self.on_press(e, erase=True))
+            for seq in ("<B3-Motion>", "<B2-Motion>"):
+                cv.bind(seq, lambda e: self.on_drag(e, erase=True))
+
+            # sidebar
+            side_outer = tk.Frame(root, bg=T["panel"], width=340)
+            side_outer.grid(row=1, column=1, sticky="ns")
+            side_outer.pack_propagate(False)
+            side_canvas = tk.Canvas(side_outer, bg=T["panel"], highlightthickness=0, width=340)
+            side_scroll = tk.Scrollbar(side_outer, orient="vertical", command=side_canvas.yview)
+            side_canvas.configure(yscrollcommand=side_scroll.set)
+            side_scroll.pack(side="right", fill="y")
+            side_canvas.pack(side="left", fill="both", expand=True)
+            side = tk.Frame(side_canvas, bg=T["panel"])
+            side_canvas.create_window((0, 0), window=side, anchor="nw", width=322)
+            side.bind("<Configure>",
+                      lambda e: side_canvas.configure(scrollregion=side_canvas.bbox("all")))
+
+            def _wheel(e):
+                side_canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+            for w in (side_canvas, side):
+                w.bind("<Enter>", lambda e: side_canvas.bind_all("<MouseWheel>", _wheel))
+                w.bind("<Leave>", lambda e: side_canvas.unbind_all("<MouseWheel>"))
+
+            def card(title):
+                outer = tk.Frame(side, bg=T["card"], highlightbackground=T["border"],
+                                 highlightthickness=1)
+                outer.pack(fill="x", padx=10, pady=(9, 0))
+                tk.Label(outer, text=title.upper(), bg=T["card"], fg=T["accent_hi"],
+                         font=(F, 8, "bold")).pack(anchor="w", padx=10, pady=(7, 3))
+                inner = tk.Frame(outer, bg=T["card"])
+                inner.pack(fill="x", padx=10, pady=(0, 9))
+                return inner
+
+            def slider(parent, label, var, lo, hi):
+                # custom themed slider (tk.Scale can't be styled properly on a dark card)
+                row = tk.Frame(parent, bg=T["card"])
+                row.pack(fill="x", pady=(6, 0))
+                tk.Label(row, text=label, bg=T["card"], fg=T["muted"], font=(F, 9)).pack(side="left")
+                val = tk.Label(row, bg=T["card"], fg=T["cyan"], font=(F, 9, "bold"),
+                               width=4, anchor="e")
+                val.pack(side="right")
+                W, pad = 130, 9
+                sc = tk.Canvas(row, width=W, height=22, bg=T["card"], highlightthickness=0,
+                               cursor="hand2")
+                sc.pack(side="right", padx=4)
+
+                def draw():
+                    sc.delete("all")
+                    x = pad + (var.get() - lo) / (hi - lo) * (W - 2 * pad)
+                    sc.create_line(pad, 11, W - pad, 11, fill=T["bg"], width=6, capstyle="round")
+                    sc.create_line(pad, 11, x, 11, fill=T["accent"], width=6, capstyle="round")
+                    sc.create_oval(x - 8, 3, x + 8, 19, fill=T["accent_hi"], outline="white")
+                    val.config(text=str(var.get()))
+
+                def setx(e):
+                    frac = min(1, max(0, (e.x - pad) / (W - 2 * pad)))
+                    var.set(int(round(lo + frac * (hi - lo))))
+                    draw()
+
+                sc.bind("<Button-1>", setx)
+                sc.bind("<B1-Motion>", setx)
+                draw()
+
+            # click mode
+            inner = card("Click mode")
+            row = tk.Frame(inner, bg=T["card"])
+            row.pack(fill="x")
+            self.mode_btns = {}
+            for text, val in (("Walls", "wall"), ("Start", "start"), ("Goal", "goal")):
+                b = tk.Label(row, text=text, fg="white", font=(F, 10, "bold"), padx=8, pady=6,
+                             cursor="hand2")
+                b.pack(side="left", expand=True, fill="x", padx=2)
+                b.bind("<Button-1>", lambda e, v=val: self.set_mode(v))
+                self.mode_btns[val] = b
+
+            # algorithms
+            inner = card("Algorithms")
+            inner.columnconfigure((0, 1), weight=1, uniform="a")
+            make_button(inner, "\u25b6  Run A*", self.run_astar, "primary").grid(
+                row=0, column=0, sticky="ew", padx=2, pady=2)
+            make_button(inner, "\u25b6  Run D* Lite", self.start_dstar, "cyan").grid(
+                row=0, column=1, sticky="ew", padx=2, pady=2)
+            make_button(inner, "Step", self.step_dstar).grid(
+                row=1, column=0, sticky="ew", padx=2, pady=2)
+            make_button(inner, "Pause / Resume", self.toggle_run).grid(
+                row=1, column=1, sticky="ew", padx=2, pady=2)
+
+            # map
+            inner = card("Map")
+            row = tk.Frame(inner, bg=T["card"])
+            row.pack(fill="x")
+            for text, cmd in (("Reset", self.reset_search), ("Clear walls", self.clear_walls),
+                              ("Random", self.random_walls)):
+                make_button(row, text, cmd).pack(side="left", expand=True, fill="x", padx=2)
+            slider(inner, "Random density %", self.density, 5, 50)
+
+            # grid size
+            inner = card("Grid size (3 - 200)")
+            row = tk.Frame(inner, bg=T["card"])
+            row.pack(fill="x")
+
+            def spin(label, var):
+                tk.Label(row, text=label, bg=T["card"], fg=T["muted"], font=(F, 9)).pack(side="left")
+                sp = tk.Spinbox(row, from_=MIN_N, to=MAX_N, width=4, textvariable=var,
+                                command=self.apply_size, bg=T["card2"], fg=T["text"],
+                                insertbackground=T["text"], buttonbackground=T["card2"],
+                                relief="flat", highlightthickness=1,
+                                highlightbackground=T["border"], highlightcolor=T["accent"],
+                                font=(F, 11))
+                sp.pack(side="left", padx=(4, 10))
+                sp.bind("<Return>", self.apply_size)
+                sp.bind("<FocusOut>", self.apply_size)
+
+            spin("Rows", self.rows_var)
+            spin("Cols", self.cols_var)
+            make_button(row, "Apply", self.apply_size, "primary").pack(side="right")
+
+            # options
+            inner = card("Options")
+            make_toggle(inner, "8-directional moves", self.diag_var, self.on_diag).pack(fill="x", pady=1)
+            make_toggle(inner, "Show cell values (g / h / f)", self.show_g, self.redraw).pack(fill="x", pady=1)
+            slider(inner, "Robot delay (ms)", self.speed, 30, 1000)
+
+            # legend
+            inner = card("Legend")
+            items = (("start", T["green"]), ("goal", T["red"]), ("wall", T["wall"]),
+                     ("expanded", T["explored"]), ("open", T["open"]),
+                     ("changed", T["changed"]), ("plan", T["amber"]), ("trail", T["orange"]),
+                     ("robot", T["cyan"]))
+            for i, (text, colr) in enumerate(items):
+                cell = tk.Frame(inner, bg=T["card"])
+                cell.grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 4), pady=1)
+                tk.Label(cell, bg=colr, width=2, height=1).pack(side="left")
+                tk.Label(cell, text=" " + text, bg=T["card"], fg=T["muted"],
+                         font=(F, 9)).pack(side="left")
+
+            # what the numbers in each cell mean
+            inner = card("Cell values")
+            tk.Label(inner, justify="left", anchor="w", bg=T["card"], fg=T["muted"],
+                     font=(F, 9), wraplength=262,
+                     text="A*:  g = cost from start,  h = heuristic to goal,  f = g + h\n"
+                          "D* Lite:  g,  rhs = one-step look-ahead,  f = key k1 = "
+                          "min(g, rhs) + h + km\n"
+                          "amber numbers = g and rhs disagree (state is inconsistent).  "
+                          "Cells below 44 px only show f; below 24 px no numbers."
+                     ).pack(fill="x")
+
+            # states changed by the last obstacle edit
+            inner = card("Changed states (D* Lite)")
+            self.change_text = tk.Text(inner, bg=T["cell"], fg=T["text"], font=(FM, 9),
+                                       relief="flat", height=9, width=34, wrap="none",
+                                       state="disabled")
+            self.change_text.tag_configure("hdr", foreground=T["changed"],
+                                           font=(FM, 9, "bold"))
+            self.change_text.pack(fill="x")
+            self.show_change_log()
+
+            # status bar
+            bar = tk.Frame(root, bg=T["panel"])
+            bar.grid(row=2, column=0, columnspan=2, sticky="ew")
+            tk.Frame(bar, bg=T["accent"], width=6).pack(side="left", fill="y")
+            self.status_lbl = tk.Label(bar, textvariable=self.status, bg=T["panel"], fg=T["text"],
+                                       font=(FM, 10), anchor="w", justify="left", height=2,
+                                       wraplength=1200)
+            self.status_lbl.pack(side="left", fill="x", expand=True, padx=12, pady=6)
+
+        def set_mode(self, val):
+            self.mode.set(val)
+            for k, b in self.mode_btns.items():
+                b.config(bg=T["accent"] if k == val else T["card2"])
+
+        def say(self, text):
+            self.status.set(text)
+
+        # ---------------- state ----------------
+        def _clear_state(self):
+            self.dstar = None
+            self.running = False
+            self.finished = False
+            self.pending = []
+            self.changed = {}           # state -> remaining highlight ticks (values changed)
+            self.toggled = {}           # obstacle cells just added/removed -> ticks
+            self.change_log = {}        # state -> (old g, old rhs, new g, new rhs)
+            self.ticked_since_edit = True
+            self.replan_info = ""
+            self.edit_desc = ""
+            self.explored = set()
+            self.g_display = {}
+            self.path = []
+            self.trail = []
+            self.replans = 0
+            self.total_dstar = 0
+            self.total_astar = 0
+            self.travelled = 0
+            self.show_change_log()
+
+        def fmt(self, v):
+            return "\u221e" if v == INF else f"{v / 10:g}"
+
+        def show_change_log(self):
+            t = getattr(self, "change_text", None)
+            if t is None:
+                return
+            t.configure(state="normal")
+            t.delete("1.0", "end")
+            if self.change_log:
+                cells = sorted(self.change_log)
+                t.insert("end", f"{len(cells)} states changed  {self.edit_desc}\n", "hdr")
+                for u in cells[:300]:
+                    og, orh, ng, nr = self.change_log[u]
+                    t.insert("end", f"({u[0]},{u[1]})  g {self.fmt(og)}\u2192{self.fmt(ng)}"
+                                    f"  rhs {self.fmt(orh)}\u2192{self.fmt(nr)}\n")
+                if len(cells) > 300:
+                    t.insert("end", f"... and {len(cells) - 300} more\n")
+            else:
+                t.insert("end", "No obstacle changes yet.\nStart D* Lite, then draw or\n"
+                                "erase a wall while it runs:\nevery state whose g / rhs\n"
+                                "changes is listed here and\nturns magenta on the grid.")
+            t.configure(state="disabled")
+
+        def stop(self):
+            self.running = False
+            if self.after_id is not None:
+                self.root.after_cancel(self.after_id)
+                self.after_id = None
+
+        def reset_search(self, message="Search reset."):
+            self.stop()
+            self._clear_state()
+            self.say(message if isinstance(message, str) else "Search reset.")
+            self.redraw()
+
+        def robot_pos(self):
+            return self.dstar.start if self.dstar else self.start
+
+        # ---------------- grid size ----------------
+        def apply_size(self, _=None):
+            try:
+                rows, cols = int(self.rows_var.get()), int(self.cols_var.get())
+            except ValueError:
+                self.say("Rows and columns must be whole numbers.")
+                return
+            rows, cols = max(MIN_N, min(MAX_N, rows)), max(MIN_N, min(MAX_N, cols))
+            self.rows_var.set(str(rows))
+            self.cols_var.set(str(cols))
+            g = self.grid
+            if (rows, cols) == (g.rows, g.cols):
+                return
+            goal_in_corner = self.goal == (g.rows - 1, g.cols - 1)
+            g.rows, g.cols = rows, cols
+            g.walls = {w for w in g.walls if g.in_bounds(w)}
+            if not g.in_bounds(self.start):
+                self.start = (0, 0)
+            if goal_in_corner or not g.in_bounds(self.goal):
+                self.goal = (rows - 1, cols - 1)
+            if self.start == self.goal:
+                self.start, self.goal = (0, 0), (rows - 1, cols - 1)
+            g.walls.discard(self.start)
+            g.walls.discard(self.goal)
+            self.stop()
+            self._clear_state()
+            self.say(f"Grid resized to {rows} x {cols}.")
+            self.rebuild()
+
+        def on_canvas_resize(self, _):
+            if self.resize_job is not None:
+                self.root.after_cancel(self.resize_job)
+            self.resize_job = self.root.after(70, self.rebuild)
+
+        def rebuild(self):
+            """(Re)create the cell rectangles so the grid fills the canvas."""
+            self.resize_job = None
+            cv, g = self.canvas, self.grid
+            W, H = cv.winfo_width(), cv.winfo_height()
+            if W < 30 or H < 30:
+                return
+            self.status_lbl.config(wraplength=max(400, self.root.winfo_width() - 60))
+            pad = 14
+            self.cs = max(3, min((W - 2 * pad) // g.cols, (H - 2 * pad) // g.rows))
+            cs = self.cs
+            self.ox = (W - cs * g.cols) // 2
+            self.oy = (H - cs * g.rows) // 2
+            cv.delete("all")
+            cv.create_rectangle(self.ox - 4, self.oy - 4, self.ox + cs * g.cols + 4,
+                                self.oy + cs * g.rows + 4, outline=T["accent"], width=2)
+            outline = T["gridline"] if cs >= 9 else ""
+            self.rects, self.fills = [], []
+            for r in range(g.rows):
+                y = self.oy + r * cs
+                self.rects.append([cv.create_rectangle(self.ox + c * cs, y, self.ox + c * cs + cs,
+                                                       y + cs, fill=T["cell"], outline=outline)
+                                   for c in range(g.cols)])
+                self.fills.append([T["cell"]] * g.cols)
+            self.size_lbl.config(text=f"{g.rows} \u00d7 {g.cols}   \u00b7   cell {cs}px")
+            self.redraw()
+
+        # ---------------- mouse ----------------
+        def cell_at(self, e):
+            cell = ((e.y - self.oy) // self.cs, (e.x - self.ox) // self.cs)
+            return cell if self.grid.in_bounds(cell) else None
+
+        def on_press(self, e, erase=False):
+            self.canvas.focus_set()
+            cell = self.cell_at(e)
+            if cell is None:
+                return
+            self.last_cell = cell
+            mode = self.mode.get()
+            if erase or mode == "wall":
+                self.paint = False if erase else (cell not in self.grid.walls)
+                self.paint_cells([cell], self.paint)
+            elif mode == "start" and cell not in self.grid.walls and cell != self.goal:
+                self.start = cell
+                self.reset_search("Start moved.")
+            elif mode == "goal" and cell not in self.grid.walls and cell != self.start:
+                self.goal = cell
+                self.reset_search("Goal moved.")
+
+        def on_drag(self, e, erase=False):
+            cell = self.cell_at(e)
+            if cell is None or self.last_cell is None or cell == self.last_cell:
+                return
+            if erase or self.mode.get() == "wall":
+                self.paint_cells(line_cells(self.last_cell, cell), False if erase else self.paint)
+                self.last_cell = cell
+
+        def apply_wall(self, cell, value):
+            """Add/remove one wall. Returns True if the map really changed."""
+            if cell in (self.robot_pos(), self.goal, self.start):
+                return False
+            if value and cell not in self.grid.walls:
+                self.grid.walls.add(cell)
+            elif not value and cell in self.grid.walls:
+                self.grid.walls.discard(cell)
+            else:
+                return False
+            return True
+
+        def paint_cells(self, cells, value):
+            changed = [c for c in cells if self.apply_wall(c, value)]
+            if not changed:
+                return
+            if self.dstar is not None and self.finished:
+                self._clear_state()                     # finished run: start fresh
+                self.redraw()
+            if self.dstar is not None:
+                self.replan_now(changed)                # D* Lite repairs its plan right away
+            elif self.explored or self.path or self.g_display:
+                self.explored, self.path, self.g_display = set(), [], {}
+                self.say("Map edited. Run an algorithm.")
+                self.redraw()
+            else:
+                for c in changed:
+                    self.paint_cell(c)
+
+        def replan_now(self, cells):
+            """An obstacle was added/removed while D* Lite is running: repair the
+            search immediately and record which states changed value."""
+            d = self.dstar
+            old = {u: (d.G(u), d.RHS(u)) for u in set(d.g) | set(d.rhs)}
+            d.notify_cells_changed(cells)
+            n = d.compute_shortest_path()
+            ref = astar(self.grid, d.start, d.goal)
+            if self.ticked_since_edit:                  # a new edit "burst" starts
+                self.change_log = {}
+                self.ticked_since_edit = False
+            for u in old.keys() | set(d.g) | set(d.rhs):
+                og, orh = old.get(u, (INF, INF))
+                ng, nr = d.G(u), d.RHS(u)
+                if (og, orh) != (ng, nr):
+                    self.changed[u] = CHANGE_TTL
+                    prev = self.change_log.get(u)
+                    self.change_log[u] = ((prev[0], prev[1]) if prev else (og, orh)) + (ng, nr)
+            for c in cells:
+                self.toggled[c] = CHANGE_TTL
+            self.replans += 1
+            self.total_dstar += n
+            self.total_astar += len(ref.expanded)
+            kind = "added" if cells[-1] in self.grid.walls else "removed"
+            self.edit_desc = f"(obstacle {kind} at {cells[-1]})"
+            self.replan_info = (f"Replan #{self.replans}: D* Lite expanded {n} nodes, A* from "
+                                f"scratch would expand {len(ref.expanded)}.  ")
+            self.path = d.extract_path() or []
+            self.show_change_log()
+            self.say(f"Obstacle {kind} at {cells[-1]}: {len(self.change_log)} states changed value "
+                     f"(shown in magenta). {self.replan_info}")
+            self.redraw()
+
+        # ---------------- buttons ----------------
+        def on_diag(self):
+            self.grid.diagonal = self.diag_var.get()
+            self.reset_search("Move set changed.")
+
+        def clear_walls(self):
+            self.grid.walls.clear()
+            self.reset_search("Walls cleared.")
+
+        def random_walls(self):
+            p = self.density.get() / 100
+            g = self.grid
+            g.walls = {(r, c) for r in range(g.rows) for c in range(g.cols)
+                       if (r, c) not in (self.start, self.goal) and random.random() < p}
+            self.reset_search(f"Random walls placed ({self.density.get()}%).")
+
+        def run_astar(self):
+            self.stop()
+            self._clear_state()
+            res = astar(self.grid, self.start, self.goal)
+            self.explored = set(res.expanded)
+            self.g_display = res.g
+            self.path = res.path or []
+            if res.path:
+                self.say(f"A*: cost = {res.cost / 10:g}, steps = {len(res.path) - 1}, "
+                         f"nodes expanded = {len(res.expanded)}, generated = {len(res.g)}. "
+                         f"Each cell shows g, h and f = g + h.")
+            else:
+                self.say(f"A*: no path exists (expanded {len(res.expanded)} nodes).")
+            self.redraw()
+
+        def _init_dstar(self):
+            self.stop()
+            self._clear_state()
+            self.dstar = DStarLite(self.grid, self.start, self.goal)
+            n = self.dstar.compute_shortest_path()
+            ref = astar(self.grid, self.start, self.goal)
+            self.total_dstar, self.total_astar = n, len(ref.expanded)
+            self.trail = [self.start]
+            self.path = self.dstar.extract_path() or []
+            if self.path:
+                self.say(f"D* Lite initial plan: cost = {self.dstar.G(self.start) / 10:g}, "
+                         f"expanded {n} nodes (A* expanded {len(ref.expanded)}). "
+                         f"Draw or erase walls while the robot moves!")
+            else:
+                self.say("D* Lite: no path yet - erase some walls, they will be picked up.")
+            self.redraw()
+
+        def start_dstar(self):
+            self._init_dstar()
+            self.running = True
+            self.loop()
+
+        def step_dstar(self):
+            if self.dstar is None or self.finished:
+                self._init_dstar()
+                return
+            self.stop()
+            self.dstar_tick()
+
+        def toggle_run(self):
+            if self.dstar is None or self.finished:
+                self.start_dstar()
+            elif self.running:
+                self.stop()
+                self.say("Paused.  " + self.status.get())
+            else:
+                self.running = True
+                self.loop()
+
+        # ---------------- D* Lite robot loop ----------------
+        def loop(self):
+            self.after_id = None
+            if not self.running:
+                return
+            if self.dstar_tick():
+                self.after_id = self.root.after(self.speed.get(), self.loop)
+            else:
+                self.running = False
+
+        def dstar_tick(self):
+            """One robot step. Returns False when the run is finished."""
+            d = self.dstar
+            info = self.replan_info
+            self.replan_info = ""
+            self.ticked_since_edit = True
+            for dct in (self.changed, self.toggled):    # age the highlights
+                for k in list(dct):
+                    dct[k] -= 1
+                    if dct[k] <= 0:
+                        del dct[k]
+            self.path = d.extract_path() or []
+
+            if d.start == d.goal:
+                self.finished = True
+                self.say(f"{info}GOAL REACHED. Travelled cost = {self.travelled / 10:g}. "
+                         f"Total expansions: D* Lite {self.total_dstar} vs "
+                         f"A* replanning each time {self.total_astar}.")
+                self.redraw()
+                return False
+
+            nxt = d.best_successor(d.start)
+            if nxt is None:
+                self.say(f"{info}NO PATH from {d.start} - waiting (erase a wall to continue).")
+                self.redraw()
+                return True                     # keep looping: user may open a path
+            self.travelled += self.grid.edge_cost(d.start, nxt)
+            d.start = nxt
+            self.trail.append(nxt)
+            self.path = d.extract_path() or []
+            self.say(f"{info}Robot at {nxt}, remaining cost = {d.G(nxt) / 10:g}. "
+                     f"Replans so far: {self.replans}")
+            self.redraw()
+            return True
+
+        # ---------------- drawing ----------------
+        def centre(self, cell):
+            return (self.ox + cell[1] * self.cs + self.cs / 2,
+                    self.oy + cell[0] * self.cs + self.cs / 2)
+
+        def fill_for(self, cell):
+            if cell in self.grid.walls:
+                return T["wall"]
+            if cell == self.goal:
+                return T["red"]
+            if cell == self.start:
+                return T["green"]
+            if cell in self.changed:
+                return T["changed"]                     # value changed after an obstacle edit
+            if self.dstar is not None:
+                return T["explored"] if self.dstar.G(cell) < INF else T["cell"]
+            if cell in self.explored:
+                return T["explored"]                    # A*: closed (expanded)
+            if cell in self.g_display:
+                return T["open"]                        # A*: open (generated, not expanded)
+            return T["cell"]
+
+        def paint_cell(self, cell):
+            """Cheap single-cell colour update (used while drawing walls)."""
+            r, c = cell
+            colr = self.fill_for(cell)
+            if colr != self.fills[r][c]:
+                self.canvas.itemconfig(self.rects[r][c], fill=colr)
+                self.fills[r][c] = colr
+
+        def state_values(self):
+            """-> (second-value label, {cell: (g, second, f, inconsistent)})"""
+            grid, d = self.grid, self.dstar
+            vals = {}
+            if d is not None:
+                for u in set(d.g) | set(d.rhs):
+                    g, rhs = d.G(u), d.RHS(u)
+                    if g == INF and rhs == INF:
+                        continue
+                    f = min(g, rhs) + grid.heuristic(d.start, u) + d.km     # key k1
+                    vals[u] = (g, rhs, f, g != rhs)
+                return "rhs", vals
+            for u, g in self.g_display.items():
+                h = grid.heuristic(u, self.goal)
+                vals[u] = (g, h, g + h, False)
+            return "h", vals
+
+        def redraw(self, *_):
+            g, cv, cs = self.grid, self.canvas, self.cs
+            if len(self.rects) != g.rows or len(self.rects[0]) != g.cols:
+                return                                  # canvas will be rebuilt shortly
+            d = self.dstar
+            walls = g.walls
+            for r in range(g.rows):
+                fills, rects = self.fills[r], self.rects[r]
+                for c in range(g.cols):
+                    colr = self.fill_for((r, c))
+                    if colr != fills[c]:
+                        cv.itemconfig(rects[c], fill=colr)
+                        fills[c] = colr
+
+            cv.delete("overlay")
+            # obstacle cells that were just added / removed
+            for (r, c) in self.toggled:
+                x0, y0 = self.ox + c * cs, self.oy + r * cs
+                cv.create_rectangle(x0 + 1, y0 + 1, x0 + cs - 1, y0 + cs - 1,
+                                    outline=T["red"], width=3, tags="overlay")
+            # trail and plan. With numbers on screen a line through the cell centres would
+            # hide them, so mark the cells instead: amber frame = planned, orange dot = visited.
+            numbers_on = self.show_g.get() and cs >= 44
+            if numbers_on:
+                for (r, c) in self.path[1:]:
+                    x0, y0 = self.ox + c * cs, self.oy + r * cs
+                    cv.create_rectangle(x0 + 3, y0 + 3, x0 + cs - 3, y0 + cs - 3,
+                                        outline=T["amber"], width=3, tags="overlay")
+                rad = max(3, cs * 0.06)
+                for (r, c) in self.trail[:-1]:
+                    x0, y0 = self.ox + c * cs, self.oy + r * cs
+                    cv.create_oval(x0 + 6, y0 + cs - 6 - 2 * rad, x0 + 6 + 2 * rad, y0 + cs - 6,
+                                   fill=T["orange"], outline="", tags="overlay")
+            else:
+                if len(self.trail) > 1:
+                    pts = [x for cell in self.trail for x in self.centre(cell)]
+                    cv.create_line(*pts, fill=T["orange"], width=max(2, cs // 7),
+                                   capstyle="round", joinstyle="round", tags="overlay")
+                if len(self.path) > 1:
+                    pts = [x for cell in self.path for x in self.centre(cell)]
+                    cv.create_line(*pts, fill=T["amber"], width=max(2, cs // 9),
+                                   capstyle="round", joinstyle="round", tags="overlay")
+
+            # per-state numbers: g / h / f  (A*)   or   g / rhs / f  (D* Lite)
+            fs = max(6, min(13, cs // 6))
+            lh = fs * 1.5
+            if self.show_g.get() and cs >= 24:
+                label2, vals = self.state_values()
+                full = cs >= 44
+                for (r, c), (gv, v2, fv, incons) in vals.items():
+                    if (r, c) in walls:
+                        continue
+                    cx = self.ox + c * cs + cs / 2
+                    cy = self.oy + r * cs + cs / 2
+                    if full:
+                        col1 = T["amber"] if incons else T["gtext"]
+                        col2 = T["amber"] if incons else T["htext"]
+                        cv.create_text(cx, cy - lh, text=f"g={self.fmt(gv)}", fill=col1,
+                                       font=(F, fs), tags="overlay")
+                        cv.create_text(cx, cy, text=f"{label2}={self.fmt(v2)}", fill=col2,
+                                       font=(F, fs), tags="overlay")
+                        cv.create_text(cx, cy + lh, text=f"f={self.fmt(fv)}", fill="white",
+                                       font=(F, fs, "bold"), tags="overlay")
+                    else:
+                        cv.create_text(cx, cy, text=self.fmt(fv), fill="white",
+                                       font=(F, fs, "bold"), tags="overlay")
+
+            # S / G tags
+            for cell, letter in ((self.start, "S"), (self.goal, "G")):
+                if cs >= 44:
+                    cv.create_text(self.ox + cell[1] * cs + 4, self.oy + cell[0] * cs + 2,
+                                   anchor="nw", text=letter, fill="white",
+                                   font=(F, max(9, fs + 2), "bold"), tags="overlay")
+                elif cs >= 16:
+                    cv.create_text(*self.centre(cell), text=letter, fill="white",
+                                   font=(F, max(8, int(cs * 0.38)), "bold"), tags="overlay")
+
+            # robot marker (D* Lite)
+            if d is not None:
+                x, y = self.centre(d.start)
+                if cs >= 44:                            # ring + dot: keeps the numbers visible
+                    x0, y0 = x - cs / 2, y - cs / 2
+                    cv.create_rectangle(x0 + 2, y0 + 2, x0 + cs - 2, y0 + cs - 2,
+                                        outline=T["cyan"], width=3, tags="overlay")
+                    rad = max(4, cs * 0.09)
+                    cv.create_oval(x0 + cs - 4 - 2 * rad, y0 + 4, x0 + cs - 4, y0 + 4 + 2 * rad,
+                                   fill=T["cyan"], outline="white", tags="overlay")
+                else:
+                    rad = max(3, cs * 0.3)
+                    cv.create_oval(x - rad, y - rad, x + rad, y + rad, fill=T["cyan"],
+                                   outline="white", width=2 if cs >= 16 else 1, tags="overlay")
+
+
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    if "--test" in sys.argv:
+        self_test()
+    elif "--demo" in sys.argv:
+        demo()
+    else:
+        run_gui()
